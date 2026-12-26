@@ -1,5 +1,10 @@
 import { GRID_THEME } from '../constants/palette';
-import type { RawPoint, SketchEntity } from '../types/sketch';
+import type {
+  MotionParticle,
+  RawPoint,
+  RoamPellet,
+  SketchEntity,
+} from '../types/sketch';
 import {
   buildClosedFillPath2D,
   buildStrokePath2D,
@@ -23,8 +28,9 @@ export interface ReticleRenderState {
 
 /**
  * Dual-layer DPR-aware Canvas2D renderer:
- * - gridCanvas: clean, minimal uniform vertical & horizontal graph-paper grid (redrawn only on resize)
- * - inkCanvas: 60-120fps dynamic fine-liner ink strokes, optional spot fills, subtle lift shadows & minimal nib dot
+ * - gridCanvas: pure uniform vertical & horizontal boxy square grid on #FCFCFA paper
+ * - inkCanvas: 60-120fps fine-liner strokes, spot fills, live Pac-Man chomping,
+ *   Ghost skirt ripples, spinning Portal spiral, pellets, motion sparks, and minimal nib dot
  */
 export class CanvasRenderer {
   private gridCanvas: HTMLCanvasElement;
@@ -72,9 +78,6 @@ export class CanvasRenderer {
     this.renderStaticGrid();
   }
 
-  /**
-   * Pure, quiet uniform vertical & horizontal boxy square grid on crisp paper.
-   */
   private renderStaticGrid(): void {
     const ctx = this.gridCtx;
     const w = this.width;
@@ -84,8 +87,8 @@ export class CanvasRenderer {
     ctx.fillRect(0, 0, w, h);
 
     const step = GRID_THEME.gridSizePx;
-    const startX = ((w * 0.5) % step + step) % step;
-    const startY = ((h * 0.5) % step + step) % step;
+    const startX = (((w * 0.5) % step) + step) % step;
+    const startY = (((h * 0.5) % step) + step) % step;
 
     ctx.beginPath();
     ctx.strokeStyle = GRID_THEME.gridLine;
@@ -110,13 +113,46 @@ export class CanvasRenderer {
     entities: SketchEntity[];
     activeStroke: ActiveStrokeRender | null;
     reticle: ReticleRenderState;
+    pellets: RoamPellet[];
+    particles: MotionParticle[];
   }): void {
-    const { entities, activeStroke, reticle } = params;
+    const { entities, activeStroke, reticle, pellets, particles } = params;
     const ctx = this.inkCtx;
 
     ctx.clearRect(0, 0, this.width, this.height);
 
-    // 1. Render all finalized and in-progress intro / user stroke entities
+    // 1. Render Alive-mode Pac-Man pellets along the grid corridor
+    if (pellets.length > 0) {
+      ctx.save();
+      for (const pel of pellets) {
+        if (pel.eaten || pel.pop <= 0.01) continue;
+        const r = 4.2 * pel.pop;
+        ctx.beginPath();
+        ctx.fillStyle = '#FACC15';
+        ctx.strokeStyle = '#18181B';
+        ctx.lineWidth = 1.6;
+        ctx.arc(pel.x, pel.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 2. Render playful motion dust / chomp spark particles
+    if (particles.length > 0) {
+      ctx.save();
+      for (const p of particles) {
+        const alpha = Math.max(0, 1 - p.life / p.maxLife);
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size * (0.4 + 0.6 * alpha), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 3. Render all finalized and in-progress entities
     for (const entity of entities) {
       if (entity.opacity <= 0.01) continue;
 
@@ -127,7 +163,7 @@ export class CanvasRenderer {
       }
     }
 
-    // 2. Render active freehand stroke while user is drawing
+    // 4. Render active freehand stroke while user is drawing
     if (activeStroke && activeStroke.cachedPath) {
       ctx.save();
       ctx.fillStyle = activeStroke.color;
@@ -135,7 +171,7 @@ export class CanvasRenderer {
       ctx.restore();
     }
 
-    // 3. Render tiny unobtrusive ink nib dot on open canvas (no big circle!)
+    // 5. Render minimal colored pen nib dot in Canvas mode (never a big circle)
     if (reticle.visible) {
       this.renderPenDot(ctx, reticle);
     }
@@ -149,7 +185,7 @@ export class CanvasRenderer {
     if (!body) return;
 
     const lift = entity.lift;
-    const scale = 1 + 0.014 * lift;
+    const baseScale = 1 + 0.014 * lift;
 
     ctx.save();
     if (entity.opacity < 0.995) {
@@ -158,15 +194,55 @@ export class CanvasRenderer {
 
     ctx.translate(body.position.x, body.position.y);
     ctx.rotate(body.angle);
-    if (lift > 0.005) {
-      ctx.scale(scale, scale);
-    }
+    ctx.scale(baseScale * entity.squashX, baseScale * entity.squashY);
 
-    // Subtle crisp paper-cutout drop shadow only when physical modes lift the strokes
     const hasShadow = lift > 0.03;
     const speedBoost = hasShadow ? Math.min(body.speed * 0.24, 2.5) : 0;
 
+    // Live animated procedural Pac-Man (pre-drawn cast member)
+    if (entity.animKind === 'pacman') {
+      this.renderAnimatedPacman(
+        ctx,
+        entity.proceduralRadius ?? 30,
+        entity.animPhase,
+        entity.moveAngle,
+        '#FACC15',
+        '#18181B',
+        2.4,
+        hasShadow,
+        lift,
+        speedBoost
+      );
+      ctx.restore();
+      return;
+    }
+
+    // Live animated Pinky Arcade Ghost with rippling skirt & tracking blue eyes
+    if (entity.animKind === 'ghost') {
+      this.renderAnimatedGhost(
+        ctx,
+        entity.proceduralRadius ?? 28,
+        entity.animPhase,
+        entity.lookDx,
+        entity.lookDy,
+        hasShadow,
+        lift,
+        speedBoost
+      );
+      ctx.restore();
+      return;
+    }
+
+    // Standard high-FPS cached Path2D cartoon & user strokes (+ rotating Portal spiral!)
     for (const piece of entity.pieces) {
+      const isSpinningSpiral =
+        entity.animKind === 'portal' && piece.partRole === 'portal-spiral';
+
+      if (isSpinningSpiral) {
+        ctx.save();
+        ctx.rotate(entity.animPhase * 2.2);
+      }
+
       if (piece.fillColor && piece.localFillPath) {
         if (hasShadow && !piece.detailOnly) {
           ctx.shadowColor = `rgba(24, 24, 27, ${(0.13 * lift).toFixed(3)})`;
@@ -194,6 +270,142 @@ export class CanvasRenderer {
         ctx.fillStyle = piece.color;
         ctx.fill(piece.localPath);
       }
+
+      if (isSpinningSpiral) {
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  private renderAnimatedPacman(
+    ctx: CanvasRenderingContext2D,
+    radius: number,
+    phase: number,
+    dirAngle: number,
+    fillColor: string,
+    strokeColor: string,
+    lineWidth: number,
+    hasShadow: boolean,
+    lift: number,
+    speedBoost: number
+  ): void {
+    // Crisp arcade chomping oscillation (4 deg -> 35 deg half-angle)
+    const chomp = 0.5 + 0.5 * Math.sin(phase * 11.5);
+    const mouthHalf = 0.06 + chomp * 0.56;
+
+    ctx.save();
+    ctx.rotate(dirAngle);
+
+    if (hasShadow) {
+      ctx.shadowColor = `rgba(24, 24, 27, ${(0.14 * lift).toFixed(3)})`;
+      ctx.shadowBlur = 3 + lift * 5 + speedBoost;
+      ctx.shadowOffsetX = 0.8 * lift;
+      ctx.shadowOffsetY = 2.0 * lift + speedBoost * 0.5;
+    }
+
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, radius, mouthHalf, Math.PI * 2 - mouthHalf);
+    ctx.closePath();
+
+    ctx.fillStyle = fillColor;
+    ctx.fill();
+
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = lineWidth;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    // Keep eye cleanly above the mouth even when Pac-Man faces left!
+    const normA = ((dirAngle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+    const flipped = normA > Math.PI * 0.5 && normA < Math.PI * 1.5;
+    const eyeY = flipped ? radius * 0.44 : -radius * 0.44;
+    ctx.beginPath();
+    ctx.fillStyle = strokeColor;
+    ctx.arc(radius * 0.14, eyeY, Math.max(2.2, radius * 0.105), 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  private renderAnimatedGhost(
+    ctx: CanvasRenderingContext2D,
+    radius: number,
+    phase: number,
+    lookDx: number,
+    lookDy: number,
+    hasShadow: boolean,
+    lift: number,
+    speedBoost: number
+  ): void {
+    const r = radius;
+    const bottomY = r * 1.06;
+    const domeY = -r * 0.12;
+    const waveShift = Math.sin(phase * 9.5) * 1.1;
+
+    ctx.save();
+
+    if (hasShadow) {
+      ctx.shadowColor = `rgba(24, 24, 27, ${(0.14 * lift).toFixed(3)})`;
+      ctx.shadowBlur = 3 + lift * 5 + speedBoost;
+      ctx.shadowOffsetX = 0.8 * lift;
+      ctx.shadowOffsetY = 2.0 * lift + speedBoost * 0.5;
+    }
+
+    ctx.beginPath();
+    ctx.arc(0, domeY, r, Math.PI, Math.PI * 2);
+    ctx.lineTo(r, bottomY);
+
+    // 3 lively undulating scalloped tentacles along bottom skirt
+    const segs = 24;
+    for (let i = 1; i <= segs; i++) {
+      const t = i / segs;
+      const sx = r - t * (r * 2);
+      const sy = bottomY - Math.abs(Math.sin(t * Math.PI * 3 + waveShift)) * (r * 0.3);
+      ctx.lineTo(sx, sy);
+    }
+    ctx.closePath();
+
+    ctx.fillStyle = '#F472B6';
+    ctx.fill();
+
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = '#18181B';
+    ctx.lineWidth = 2.3;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    // Big white oval eyes + directional electric-blue pupils tracking Pac-Man
+    const eyeOffsets = [-r * 0.35, r * 0.33];
+    const eyeRx = r * 0.25;
+    const eyeRy = r * 0.31;
+    const eyeY = domeY + r * 0.02;
+
+    for (const ex of eyeOffsets) {
+      ctx.beginPath();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.strokeStyle = '#18181B';
+      ctx.lineWidth = 1.7;
+      ctx.ellipse(ex, eyeY, eyeRx, eyeRy, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.fillStyle = '#0284C7';
+      ctx.arc(
+        ex + lookDx * (eyeRx * 0.42),
+        eyeY + lookDy * (eyeRy * 0.35),
+        Math.max(2.4, r * 0.115),
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
     }
 
     ctx.restore();
@@ -229,7 +441,6 @@ export class CanvasRenderer {
         (entity.progress - startFrac) / Math.max(0.001, endFrac - startFrac)
       );
 
-      // Pop in subtle interior spot fill right as its outline finishes closing
       if (piece.fillColor && piece.closed && localProgress > 0.72) {
         const fillAlpha = Math.min(1, (localProgress - 0.72) / 0.28);
         const fillPath = buildClosedFillPath2D(piece.worldPoints, 0, 0);
@@ -262,7 +473,6 @@ export class CanvasRenderer {
       }
     }
 
-    // Crisp subtle fine-liner nib dot at the advancing stroke tip
     if (activeTip) {
       ctx.beginPath();
       ctx.fillStyle = activeTip.color;
@@ -274,9 +484,6 @@ export class CanvasRenderer {
     ctx.restore();
   }
 
-  /**
-   * Minimal, zero-clutter pen nib indicator (tiny colored dot with subtle white ring).
-   */
   private renderPenDot(ctx: CanvasRenderingContext2D, reticle: ReticleRenderState): void {
     const { x, y, isDrawing, color } = reticle;
     ctx.save();
@@ -284,13 +491,11 @@ export class CanvasRenderer {
 
     const r = isDrawing ? 2.4 : 3.2;
 
-    // Subtle white halo for contrast over dark strokes
     ctx.beginPath();
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
     ctx.arc(0, 0, r + 1.5, 0, Math.PI * 2);
     ctx.fill();
 
-    // Crisp colored ink dot
     ctx.beginPath();
     ctx.fillStyle = color;
     ctx.arc(0, 0, r, 0, Math.PI * 2);

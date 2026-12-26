@@ -1,12 +1,19 @@
+import Matter from 'matter-js';
 import { generateIntroDoodles } from '../constants/introDoodles';
 import { INK_HEX } from '../constants/palette';
 import type {
+  AppVersion,
   DebugSnapshot,
   FinalizedPiece,
   HeroLayoutMetrics,
   PhysicsMode,
   SketchEntity,
 } from '../types/sketch';
+import {
+  AliveBehavior,
+  computeWeightedThrowVelocity,
+  type PointerSample,
+} from './AliveBehavior';
 import { CanvasRenderer, type ActiveStrokeRender } from './CanvasRenderer';
 import { CURSOR_FIELD_CONFIG, PhysicsWorld } from './PhysicsWorld';
 import { SoundEngine } from './SoundEngine';
@@ -19,6 +26,10 @@ import {
 const MAX_USER_STROKES = 90;
 const USER_STROKE_SIZE = 3.2;
 
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
 function easeOutCubic(t: number): number {
   const c = Math.max(0, Math.min(1, t));
   return 1 - Math.pow(1 - c, 3);
@@ -26,28 +37,41 @@ function easeOutCubic(t: number): number {
 
 export interface SketchControllerCallbacks {
   onModeChange: (mode: PhysicsMode) => void;
+  onVersionChange: (version: AppVersion) => void;
   onCountsChange: (counts: { userCount: number; totalCount: number }) => void;
   onMuteChange?: (muted: boolean) => void;
 }
 
 /**
- * Imperative 60-120fps orchestrator owning the animation loop, Matter.js world,
- * dual-canvas renderer, fine-liner pointer drawing pipeline, intro choreography,
- * and the non-negotiable instant viewport-exit-to-No-Gravity rule.
+ * Imperative 60-120fps orchestrator supporting BOTH versions:
+ * - 'canvas': Interactive fine-liner drawing + Pac-Man draw animation + 3-mode physics
+ * - 'alive': Drawing disabled; characters roam autonomously AND are silky draggable & throwable
  */
 export class SketchController {
   private inkCanvas: HTMLCanvasElement;
   private renderer: CanvasRenderer;
   private physics: PhysicsWorld;
+  private alive: AliveBehavior;
   private sound: SoundEngine;
   private callbacks: SketchControllerCallbacks;
   private measureMetrics: () => HeroLayoutMetrics;
 
+  private appVersion: AppVersion = 'canvas';
   private entities: SketchEntity[] = [];
   private activeStroke: ActiveStrokeRender | null = null;
   private activePointerId: number | null = null;
   private activeStrokeDirty = false;
   private activeInkHex: string = INK_HEX.jet;
+
+  /** Smooth grab & throw state in Alive mode */
+  private grabbedEntity: SketchEntity | null = null;
+  private grabPointerId: number | null = null;
+  private grabOffsetX = 0;
+  private grabOffsetY = 0;
+  private grabStartX = 0;
+  private grabStartY = 0;
+  private grabTotalDist = 0;
+  private pointerHistory: PointerSample[] = [];
 
   private rafId: number | null = null;
   private lastFrameMs = 0;
@@ -55,6 +79,7 @@ export class SketchController {
   private strokeSeq = 0;
   private fpsEstimate = 60;
   private disposed = false;
+  private cachedMetrics: HeroLayoutMetrics;
 
   private cursor = {
     x: 0,
@@ -76,14 +101,17 @@ export class SketchController {
     this.callbacks = params.callbacks;
 
     this.sound = new SoundEngine();
+    this.alive = new AliveBehavior({
+      onBounceImpact: (intensity) => this.sound.playCollisionImpact(intensity),
+    });
     this.physics = new PhysicsWorld({
       onCollisionImpact: (intensity) => this.sound.playCollisionImpact(intensity),
     });
     this.renderer = new CanvasRenderer(params.gridCanvas, params.inkCanvas);
 
-    const initialMetrics = this.measureMetrics();
-    this.cursor.x = initialMetrics.width * 0.5;
-    this.cursor.y = initialMetrics.height * 0.5;
+    this.cachedMetrics = this.measureMetrics();
+    this.cursor.x = this.cachedMetrics.width * 0.5;
+    this.cursor.y = this.cachedMetrics.height * 0.5;
     this.physics.setCursorPosition(this.cursor.x, this.cursor.y, true);
 
     this.handleResize();
@@ -105,6 +133,44 @@ export class SketchController {
     return this.sound.isMuted();
   }
 
+  public setAppVersion(nextVersion: AppVersion): void {
+    if (this.appVersion === nextVersion) return;
+
+    if (this.activeStroke) {
+      this.commitActiveStroke();
+    }
+    if (this.grabbedEntity) {
+      this.releaseGrabbedEntity(false);
+    }
+
+    this.appVersion = nextVersion;
+    this.sound.playModeSwitch(nextVersion === 'alive' ? 'cursor' : 'zero');
+
+    if (nextVersion === 'alive') {
+      if (this.physics.getMode() !== 'zero') {
+        this.physics.setModeImmediate('zero', this.entities);
+        this.callbacks.onModeChange('zero');
+      }
+      this.cachedMetrics = this.measureMetrics();
+      this.alive.initForAlive(this.entities, this.cachedMetrics);
+      this.inkCanvas.style.cursor = 'default';
+    } else {
+      this.alive.reset();
+      this.inkCanvas.style.cursor = '';
+      for (const e of this.entities) {
+        e.isGrabbed = false;
+        e.throwActive = false;
+        e.squashX = 1;
+        e.squashY = 1;
+        if (e.animKind === 'pacman') {
+          e.moveAngle = 0;
+        }
+      }
+    }
+
+    this.callbacks.onVersionChange(nextVersion);
+  }
+
   public setMode(nextMode: PhysicsMode, silent = false): void {
     const prev = this.physics.getMode();
     if (prev === nextMode) return;
@@ -117,6 +183,7 @@ export class SketchController {
   }
 
   public undoLastStroke(): void {
+    if (this.appVersion !== 'canvas') return;
     for (let i = this.entities.length - 1; i >= 0; i--) {
       const entity = this.entities[i];
       if (!entity.fadingOut) {
@@ -129,30 +196,41 @@ export class SketchController {
   }
 
   public clearAll(): void {
+    if (this.appVersion !== 'canvas') return;
     this.physics.clearDynamicBodies(this.entities);
+    this.alive.reset();
     this.entities = [];
     this.activeStroke = null;
     this.activePointerId = null;
+    this.grabbedEntity = null;
+    this.grabPointerId = null;
     this.emitCounts();
   }
 
   public replayIntro(): void {
-    this.clearAll();
+    if (this.grabbedEntity) {
+      this.releaseGrabbedEntity(false);
+    }
+    this.physics.clearDynamicBodies(this.entities);
+    this.alive.reset();
+    this.entities = [];
+    this.activeStroke = null;
+    this.activePointerId = null;
     this.setMode('zero', true);
     this.sound.playModeSwitch('zero');
     this.startIntro();
   }
 
   private startIntro(): void {
-    const metrics = this.measureMetrics();
+    this.cachedMetrics = this.measureMetrics();
     this.physics.syncBoundsAndObstacles(
-      metrics.width,
-      metrics.height,
-      metrics.obstacles,
+      this.cachedMetrics.width,
+      this.cachedMetrics.height,
+      this.cachedMetrics.obstacles,
       this.entities
     );
 
-    const specs = generateIntroDoodles(metrics);
+    const specs = generateIntroDoodles(this.cachedMetrics);
     this.introOriginMs = performance.now();
 
     for (let i = 0; i < specs.length; i++) {
@@ -162,10 +240,11 @@ export class SketchController {
         fillColor: p.fillColor,
         closed: p.closed ?? false,
         detailOnly: p.detailOnly ?? false,
+        partRole: p.partRole,
         size: p.size,
-        thinning: p.thinning ?? 0.28,
-        taperStart: p.taperStart ?? 3,
-        taperEnd: p.taperEnd ?? 4,
+        thinning: p.thinning ?? 0.24,
+        taperStart: p.taperStart ?? 2,
+        taperEnd: p.taperEnd ?? 3,
         worldPoints: p.points,
         localPath: null,
         localFillPath: null,
@@ -181,6 +260,8 @@ export class SketchController {
       this.entities.push({
         id: spec.id,
         source: 'intro',
+        animKind: spec.animKind,
+        proceduralRadius: spec.proceduralRadius,
         pieces,
         body: null,
         introStartMs: spec.startDelay,
@@ -192,8 +273,25 @@ export class SketchController {
         fadingOut: false,
         orbitRadius,
         orbitDirection: 1,
-        boundingRadius: 42,
+        boundingRadius: 48,
         ignoredObstacleIds: new Set(),
+        animPhase: i * 0.7,
+        facing: 1,
+        moveAngle: 0,
+        squashX: 1,
+        squashY: 1,
+        roamVx: 0,
+        roamVy: 0,
+        roamTimer: 1.0,
+        blinkCooldown: 1.5 + i * 0.4,
+        isBlinking: false,
+        lookDx: -1,
+        lookDy: 0,
+        isGrabbed: false,
+        throwActive: false,
+        throwVx: 0,
+        throwVy: 0,
+        throwAngVel: 0,
       });
     }
 
@@ -205,7 +303,6 @@ export class SketchController {
     entity.finalized = true;
     entity.progress = 1;
 
-    // Use structural contour pieces for crisp, lightweight Matter.js collision parts
     const physicsPieces = entity.pieces.filter((p) => !p.detailOnly);
     const sourcePieces = physicsPieces.length > 0 ? physicsPieces : entity.pieces;
 
@@ -219,7 +316,6 @@ export class SketchController {
     entity.body = body;
     entity.boundingRadius = boundingRadius;
 
-    // Cache local-space Path2D & optional fill Path2D centered on Matter.js's exact center of mass
     for (const piece of entity.pieces) {
       piece.centerOffsetX = body.position.x;
       piece.centerOffsetY = body.position.y;
@@ -245,6 +341,12 @@ export class SketchController {
     }
 
     this.physics.addEntityBody(entity);
+
+    if (this.appVersion === 'alive' && entity.source === 'intro') {
+      const a = Math.random() * Math.PI * 2;
+      entity.roamVx = Math.cos(a) * 95;
+      entity.roamVy = Math.sin(a) * 95;
+    }
   }
 
   private emitCounts(): void {
@@ -259,12 +361,93 @@ export class SketchController {
   }
 
   /**
+   * Releases any currently grabbed character in Alive mode, smoothly launching it
+   * using the recency-weighted release velocity buffer.
+   */
+  private releaseGrabbedEntity(allowThrow = true): void {
+    const entity = this.grabbedEntity;
+    const pointerId = this.grabPointerId;
+    this.grabbedEntity = null;
+    this.grabPointerId = null;
+
+    if (pointerId !== null) {
+      try {
+        if (this.inkCanvas.hasPointerCapture(pointerId)) {
+          this.inkCanvas.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore synthetic release errors
+      }
+    }
+
+    if (this.appVersion === 'alive') {
+      this.inkCanvas.style.cursor = 'default';
+    }
+
+    if (!entity || !entity.body) {
+      this.pointerHistory = [];
+      return;
+    }
+
+    entity.isGrabbed = false;
+    const mode = this.physics.getMode();
+
+    if (!allowThrow) {
+      this.pointerHistory = [];
+      return;
+    }
+
+    // Short tap without meaningful drag -> playful startled hop!
+    if (this.grabTotalDist < 8) {
+      if (mode === 'zero') {
+        this.alive.pokeEntity(entity, this.grabStartX, this.grabStartY);
+      } else {
+        Matter.Body.setVelocity(entity.body, {
+          x: (Math.random() - 0.5) * 4,
+          y: -6.5,
+        });
+      }
+      this.sound.playPenTouch(false);
+      this.pointerHistory = [];
+      return;
+    }
+
+    const { vx, vy } = computeWeightedThrowVelocity(
+      this.pointerHistory,
+      performance.now(),
+      1650
+    );
+    this.pointerHistory = [];
+
+    if (mode === 'zero') {
+      // Smooth ballistic glide, elastic bounces, character bumps, & zero-snap roam resume
+      this.alive.launchEntity(entity, vx, vy);
+    } else {
+      // Direct silky injection into 120Hz Matter.js world (Gravity / Cursor Gravity)
+      Matter.Body.setVelocity(entity.body, {
+        x: clamp(vx / 120, -14, 14),
+        y: clamp(vy / 120, -14, 14),
+      });
+      Matter.Body.setAngularVelocity(
+        entity.body,
+        clamp(vx * 0.000075, -0.095, 0.095)
+      );
+    }
+
+    this.sound.playPenTouch(false);
+  }
+
+  /**
    * Non-negotiable Instant Exit-to-No-Gravity handler.
    * Executes synchronously inside the exit event callback with zero frame lag.
    */
   private handleViewportExit = (): void => {
     this.cursor.inside = false;
     this.cursor.overInteractiveUI = false;
+
+    if (this.grabbedEntity) {
+      this.releaseGrabbedEntity(true);
+    }
 
     if (this.physics.getMode() !== 'zero') {
       this.physics.setModeImmediate('zero', this.entities);
@@ -322,6 +505,16 @@ export class SketchController {
 
     const target = e.target as Element | null;
     this.cursor.overInteractiveUI = Boolean(target?.closest?.('[data-interactive-ui]'));
+
+    // Tactile hover grab cue in Alive mode (zero React re-renders!)
+    if (this.appVersion === 'alive' && !this.grabbedEntity) {
+      if (this.cursor.overInteractiveUI) {
+        this.inkCanvas.style.cursor = 'default';
+      } else {
+        const hoverHit = this.alive.pickEntityAt(x, y, this.entities);
+        this.inkCanvas.style.cursor = hoverHit ? 'grab' : 'default';
+      }
+    }
   };
 
   private onCanvasPointerDown = (e: PointerEvent): void => {
@@ -331,6 +524,39 @@ export class SketchController {
 
     e.preventDefault();
 
+    // ALIVE MODE: Drawing disabled — grab, drag, and throw characters smoothly!
+    if (this.appVersion === 'alive') {
+      const hit = this.alive.pickEntityAt(e.clientX, e.clientY, this.entities);
+      if (!hit || !hit.body) return;
+
+      try {
+        this.inkCanvas.setPointerCapture(e.pointerId);
+      } catch {
+        // Synthetic pointer events in tests may not support capture
+      }
+
+      this.grabbedEntity = hit;
+      this.grabPointerId = e.pointerId;
+      this.grabOffsetX = hit.body.position.x - e.clientX;
+      this.grabOffsetY = hit.body.position.y - e.clientY;
+      this.grabStartX = e.clientX;
+      this.grabStartY = e.clientY;
+      this.grabTotalDist = 0;
+
+      hit.isGrabbed = true;
+      hit.throwActive = false;
+      hit.throwVx = 0;
+      hit.throwVy = 0;
+      hit.squashX = 1.09;
+      hit.squashY = 0.92;
+
+      this.pointerHistory = [{ x: e.clientX, y: e.clientY, tMs: performance.now() }];
+      this.inkCanvas.style.cursor = 'grabbing';
+      this.sound.playPenTouch(true);
+      return;
+    }
+
+    // CANVAS MODE: Interactive fine-liner freehand drawing
     try {
       this.inkCanvas.setPointerCapture(e.pointerId);
     } catch {
@@ -355,6 +581,45 @@ export class SketchController {
   };
 
   private onCanvasPointerMove = (e: PointerEvent): void => {
+    // Active character drag in Alive mode
+    if (this.grabbedEntity && this.grabPointerId === e.pointerId) {
+      if (
+        e.pointerType !== 'touch' &&
+        (e.clientX <= 0 ||
+          e.clientY <= 0 ||
+          e.clientX >= window.innerWidth ||
+          e.clientY >= window.innerHeight)
+      ) {
+        this.handleViewportExit();
+        return;
+      }
+
+      const events =
+        typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [e];
+      const samples = events.length > 0 ? events : [e];
+      const nowMs = performance.now();
+
+      for (const sample of samples) {
+        const prev = this.pointerHistory[this.pointerHistory.length - 1];
+        if (prev) {
+          this.grabTotalDist += Math.hypot(sample.clientX - prev.x, sample.clientY - prev.y);
+        }
+        this.pointerHistory.push({
+          x: sample.clientX,
+          y: sample.clientY,
+          tMs: nowMs,
+        });
+      }
+
+      // Prune history older than 140ms to keep ring buffer tiny
+      const cutoff = nowMs - 140;
+      while (this.pointerHistory.length > 2 && this.pointerHistory[0].tMs < cutoff) {
+        this.pointerHistory.shift();
+      }
+      return;
+    }
+
+    // Active freehand drawing in Canvas mode
     if (!this.activeStroke || this.activePointerId !== e.pointerId) return;
 
     if (
@@ -388,6 +653,11 @@ export class SketchController {
   };
 
   private onCanvasPointerUp = (e: PointerEvent): void => {
+    if (this.grabbedEntity && this.grabPointerId === e.pointerId) {
+      this.releaseGrabbedEntity(true);
+      return;
+    }
+
     if (this.activePointerId !== e.pointerId) return;
     try {
       if (this.inkCanvas.hasPointerCapture(e.pointerId)) {
@@ -445,6 +715,23 @@ export class SketchController {
       orbitDirection: 1,
       boundingRadius: 34,
       ignoredObstacleIds: new Set(),
+      animPhase: 0,
+      facing: 1,
+      moveAngle: 0,
+      squashX: 1,
+      squashY: 1,
+      roamVx: 0,
+      roamVy: 0,
+      roamTimer: 1.2,
+      blinkCooldown: 3,
+      isBlinking: false,
+      lookDx: 1,
+      lookDy: 0,
+      isGrabbed: false,
+      throwActive: false,
+      throwVx: 0,
+      throwVy: 0,
+      throwAngVel: 0,
     };
 
     this.finalizeEntity(entity, true);
@@ -495,6 +782,9 @@ export class SketchController {
       case '3':
         this.setMode('cursor');
         break;
+      case 'v':
+        this.setAppVersion(this.appVersion === 'canvas' ? 'alive' : 'canvas');
+        break;
       case 'r':
         this.replayIntro();
         break;
@@ -513,12 +803,16 @@ export class SketchController {
   };
 
   public handleResize = (): void => {
-    const metrics = this.measureMetrics();
-    this.renderer.resize(metrics.width, metrics.height, window.devicePixelRatio || 1);
+    this.cachedMetrics = this.measureMetrics();
+    this.renderer.resize(
+      this.cachedMetrics.width,
+      this.cachedMetrics.height,
+      window.devicePixelRatio || 1
+    );
     this.physics.syncBoundsAndObstacles(
-      metrics.width,
-      metrics.height,
-      metrics.obstacles,
+      this.cachedMetrics.width,
+      this.cachedMetrics.height,
+      this.cachedMetrics.obstacles,
       this.entities
     );
   };
@@ -531,7 +825,6 @@ export class SketchController {
 
     window.addEventListener('pointermove', this.onGlobalPointerMove, { passive: true });
 
-    // Non-negotiable Instant Viewport Exit listeners (strictly on documentElement / document / window)
     document.documentElement.addEventListener('mouseleave', this.onDocMouseLeave);
     document.addEventListener('pointerout', this.onDocPointerOut);
     window.addEventListener('blur', this.onWindowBlur);
@@ -573,17 +866,68 @@ export class SketchController {
         }
       }
 
-      // 2. Step 120Hz fixed-timestep physics
-      this.physics.step(dtMs, this.entities);
-
-      // 3. Interpolate subtle tactile lift & graceful fade-outs
       const mode = this.physics.getMode();
-      const targetLift = mode === 'zero' ? 0 : 1;
-      const liftLerp = 1 - Math.exp(-10 * dtSec);
 
+      // 2. Step 120Hz Matter.js physics (active always in Canvas or when Gravity/Cursor is active)
+      if (this.appVersion === 'canvas' || mode !== 'zero') {
+        this.physics.step(dtMs, this.entities);
+      }
+
+      // 3. Critically-damped smooth spring tracking for a grabbed character in Alive mode
+      if (this.grabbedEntity && this.grabbedEntity.body) {
+        const body = this.grabbedEntity.body;
+        const padX = 42;
+        const padTop = 76;
+        const padBot = 94;
+        const targetX = clamp(
+          this.cursor.x + this.grabOffsetX,
+          padX,
+          Math.max(padX + 10, this.cachedMetrics.width - padX)
+        );
+        const targetY = clamp(
+          this.cursor.y + this.grabOffsetY,
+          padTop,
+          Math.max(padTop + 10, this.cachedMetrics.height - padBot)
+        );
+
+        const follow = 1 - Math.exp(-34 * dtSec);
+        const prevX = body.position.x;
+        const prevY = body.position.y;
+        const nextX = prevX + (targetX - prevX) * follow;
+        const nextY = prevY + (targetY - prevY) * follow;
+
+        // Smooth inertial tilt proportional to horizontal drag speed
+        const dragVx = (nextX - prevX) / Math.max(dtSec, 0.004);
+        const targetAngle = clamp(dragVx * 0.00046, -0.34, 0.34);
+        const tiltFollow = 1 - Math.exp(-16 * dtSec);
+        const angleDiff = Math.atan2(
+          Math.sin(targetAngle - body.angle),
+          Math.cos(targetAngle - body.angle)
+        );
+
+        Matter.Body.setPosition(body, { x: nextX, y: nextY });
+        Matter.Body.setVelocity(body, { x: 0, y: 0 });
+        Matter.Body.setAngle(body, body.angle + angleDiff * tiltFollow);
+        Matter.Body.setAngularVelocity(body, 0);
+      }
+
+      // 4. Step live idle animations + Alive autonomous roaming & smooth thrown coasting
+      this.alive.update({
+        dtSec,
+        appVersion: this.appVersion,
+        physicsMode: mode,
+        entities: this.entities,
+        metrics: this.cachedMetrics,
+      });
+
+      // 5. Interpolate tactile lift (lifted in Gravity/Cursor OR while grabbed/thrown!) & fade-outs
+      const liftLerp = 1 - Math.exp(-10 * dtSec);
       let removedAny = false;
+
       for (let i = this.entities.length - 1; i >= 0; i--) {
         const entity = this.entities[i];
+        const targetLift =
+          mode !== 'zero' || entity.isGrabbed || entity.throwActive ? 1 : 0;
         entity.lift += (targetLift - entity.lift) * liftLerp;
         if (Math.abs(entity.lift - targetLift) < 0.002) {
           entity.lift = targetLift;
@@ -602,7 +946,7 @@ export class SketchController {
         this.emitCounts();
       }
 
-      // 4. Rebuild live drawing Path2D only when new samples arrived
+      // 6. Rebuild live drawing Path2D only when new samples arrived
       if (this.activeStroke && this.activeStrokeDirty) {
         this.activeStroke.cachedPath = buildStrokePath2D(this.activeStroke.points, {
           size: this.activeStroke.size,
@@ -614,14 +958,19 @@ export class SketchController {
         this.activeStrokeDirty = false;
       }
 
-      // 5. Render dynamic ink canvas
+      // 7. Render dynamic ink canvas
       this.renderer.renderFrame({
         entities: this.entities,
         activeStroke: this.activeStroke,
+        pellets: this.alive.pellets,
+        particles: this.alive.particles,
         reticle: {
           x: this.cursor.x,
           y: this.cursor.y,
-          visible: this.cursor.inside && !this.cursor.overInteractiveUI,
+          visible:
+            this.appVersion === 'canvas' &&
+            this.cursor.inside &&
+            !this.cursor.overInteractiveUI,
           isDrawing: this.activeStroke !== null,
           color: this.activeInkHex,
         },
@@ -646,6 +995,7 @@ export class SketchController {
             return {
               id: e.id,
               source: e.source,
+              animKind: e.animKind,
               x: e.body ? e.body.position.x : 0,
               y: e.body ? e.body.position.y : 0,
               vx: e.body ? e.body.velocity.x : 0,
@@ -657,6 +1007,9 @@ export class SketchController {
           });
 
         return {
+          appVersion: this.appVersion,
+          canDraw: this.appVersion === 'canvas',
+          grabbedId: this.grabbedEntity?.id ?? null,
           mode: this.physics.getMode(),
           gravity: this.physics.getGravity(),
           attractorActive: this.physics.isAttractorActive(),
@@ -669,6 +1022,7 @@ export class SketchController {
         };
       },
       setMode: (mode: PhysicsMode) => this.setMode(mode),
+      setAppVersion: (version: AppVersion) => this.setAppVersion(version),
     };
   }
 

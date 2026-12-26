@@ -2,10 +2,11 @@ import type { RefObject } from 'react';
 import { motion } from 'motion/react';
 import { RotateCcw, Trash2, Undo2 } from 'lucide-react';
 import { INK_OPTIONS } from '../constants/palette';
-import type { InkId, PhysicsMode } from '../types/sketch';
+import type { AppVersion, InkId, PhysicsMode } from '../types/sketch';
 
 interface PhysicsDockProps {
   dockRef: RefObject<HTMLDivElement | null>;
+  appVersion: AppVersion;
   mode: PhysicsMode;
   activeInkId: InkId;
   totalCount: number;
@@ -83,6 +84,7 @@ function ModeIcon({ id, active }: { id: PhysicsMode; active: boolean }) {
 
 export function PhysicsDock({
   dockRef,
+  appVersion,
   mode,
   activeInkId,
   totalCount,
@@ -92,13 +94,16 @@ export function PhysicsDock({
   onReplay,
   onClear,
 }: PhysicsDockProps) {
+  const isCanvas = appVersion === 'canvas';
+
   return (
     <div className="fixed bottom-5 sm:bottom-6 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center pointer-events-none select-none max-w-[calc(100vw-24px)]">
       <motion.div
         ref={dockRef}
+        layout
         initial={{ opacity: 0, y: 14 }}
         animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.45, delay: 0.1, ease: [0.22, 1, 0.36, 1] }}
+        transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
         data-interactive-ui="true"
         data-testid="physics-dock"
         className="sketch-dock flex items-center gap-1.5 rounded-full p-1.5 pointer-events-auto"
@@ -147,81 +152,88 @@ export function PhysicsDock({
           })}
         </div>
 
-        {/* Hairline Divider */}
-        <div className="h-5 w-px bg-[#18181B]/10 mx-0.5 shrink-0" aria-hidden="true" />
+        {/* Drawing Ink Palette — shown ONLY in Canvas mode (hidden when drawing is disabled in Alive mode) */}
+        {isCanvas && (
+          <>
+            <div className="h-5 w-px bg-[#18181B]/10 mx-0.5 shrink-0" aria-hidden="true" />
 
-        {/* 6 Vibrant Fine-Liner Ink Colors */}
-        <div
-          role="group"
-          aria-label="Ink Color"
-          className="flex items-center gap-0.5 px-0.5"
-        >
-          {INK_OPTIONS.map((ink) => {
-            const active = activeInkId === ink.id;
-            return (
-              <button
-                key={ink.id}
-                type="button"
-                data-ink-id={ink.id}
-                aria-label={`Select ${ink.name} ink`}
-                aria-pressed={active}
-                title={ink.name}
-                onClick={() => onInkChange(ink.id)}
-                className="relative flex h-7 w-7 items-center justify-center rounded-full transition-transform duration-150 hover:scale-110 active:scale-95 cursor-pointer"
-              >
-                {active && (
-                  <motion.span
-                    layoutId="ink-active-ring"
-                    transition={{ type: 'spring', stiffness: 560, damping: 36 }}
-                    className="absolute inset-0.5 rounded-full border-[1.5px]"
-                    style={{ borderColor: ink.hex }}
-                  />
-                )}
-                <span
-                  className="h-3.5 w-3.5 rounded-full shadow-[inset_0_1px_1px_rgba(255,255,255,0.3)]"
-                  style={{ backgroundColor: ink.hex }}
-                />
-              </button>
-            );
-          })}
-        </div>
+            <div
+              role="group"
+              aria-label="Ink Color"
+              data-testid="ink-palette"
+              className="flex items-center gap-0.5 px-0.5"
+            >
+              {INK_OPTIONS.map((ink) => {
+                const active = activeInkId === ink.id;
+                return (
+                  <button
+                    key={ink.id}
+                    type="button"
+                    data-ink-id={ink.id}
+                    aria-label={`Select ${ink.name} ink`}
+                    aria-pressed={active}
+                    title={ink.name}
+                    onClick={() => onInkChange(ink.id)}
+                    className="relative flex h-7 w-7 items-center justify-center rounded-full transition-transform duration-150 hover:scale-110 active:scale-95 cursor-pointer"
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="ink-active-ring"
+                        transition={{ type: 'spring', stiffness: 560, damping: 36 }}
+                        className="absolute inset-0.5 rounded-full border-[1.5px]"
+                        style={{ borderColor: ink.hex }}
+                      />
+                    )}
+                    <span
+                      className="h-3.5 w-3.5 rounded-full shadow-[inset_0_1px_1px_rgba(255,255,255,0.3)]"
+                      style={{ backgroundColor: ink.hex }}
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
 
-        {/* Hairline Divider */}
         <div className="h-5 w-px bg-[#18181B]/10 mx-0.5 shrink-0 hidden sm:block" aria-hidden="true" />
 
-        {/* Minimal Utility Controls */}
+        {/* Utility Controls */}
         <div className="hidden sm:flex items-center gap-0.5 pr-0.5">
-          <button
-            type="button"
-            onClick={onUndo}
-            disabled={totalCount === 0}
-            aria-label="Undo last stroke"
-            title="Undo (⌘Z)"
-            className="flex h-8 w-8 items-center justify-center rounded-full text-[#52525B] transition-colors duration-150 hover:bg-[#18181B]/[0.06] hover:text-[#18181B] disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
-          >
-            <Undo2 className="h-3.5 w-3.5" />
-          </button>
+          {isCanvas && (
+            <button
+              type="button"
+              onClick={onUndo}
+              disabled={totalCount === 0}
+              aria-label="Undo last stroke"
+              title="Undo (⌘Z)"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-[#52525B] transition-colors duration-150 hover:bg-[#18181B]/[0.06] hover:text-[#18181B] disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+            </button>
+          )}
 
           <button
             type="button"
             onClick={onReplay}
             aria-label="Replay intro doodles"
-            title="Replay intro (R)"
+            title="Replay doodles (R)"
             className="flex h-8 w-8 items-center justify-center rounded-full text-[#52525B] transition-colors duration-150 hover:bg-[#18181B]/[0.06] hover:text-[#18181B] cursor-pointer"
           >
             <RotateCcw className="h-3.5 w-3.5" />
           </button>
 
-          <button
-            type="button"
-            onClick={onClear}
-            disabled={totalCount === 0}
-            aria-label="Clear canvas"
-            title="Clear sheet (C)"
-            className="flex h-8 w-8 items-center justify-center rounded-full text-[#52525B] transition-colors duration-150 hover:bg-[#18181B]/[0.06] hover:text-[#EC4899] disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
+          {isCanvas && (
+            <button
+              type="button"
+              onClick={onClear}
+              disabled={totalCount === 0}
+              aria-label="Clear canvas"
+              title="Clear sheet (C)"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-[#52525B] transition-colors duration-150 hover:bg-[#18181B]/[0.06] hover:text-[#EC4899] disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </motion.div>
     </div>

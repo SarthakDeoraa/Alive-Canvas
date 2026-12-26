@@ -2,7 +2,23 @@ import type Matter from 'matter-js';
 
 export type PhysicsMode = 'zero' | 'gravity' | 'cursor';
 
+export type AppVersion = 'canvas' | 'alive';
+
 export type InkId = 'jet' | 'portal' | 'pink' | 'cyan' | 'gold' | 'violet';
+
+export type DoodleAnimKind =
+  | 'pacman'
+  | 'ghost'
+  | 'portal'
+  | 'rick'
+  | 'morty'
+  | 'pickle'
+  | 'meeseeks'
+  | 'tom'
+  | 'jerry'
+  | 'mickey'
+  | 'scooby'
+  | 'phineas-ferb';
 
 export interface InkOption {
   id: InkId;
@@ -25,18 +41,24 @@ export interface AuthoredStrokePiece {
   thinning?: number;
   taperStart?: number;
   taperEnd?: number;
-  /** Optional subtle flat fill inside a closed doodle contour (e.g., white eyes, Pac-Man gold, BMO teal) */
   fillColor?: string;
   closed?: boolean;
-  /** Whether to skip physics capsule generation for tiny inner facial details */
   detailOnly?: boolean;
+  /** Optional role tag for live procedural sub-animations (e.g. rotating portal spiral) */
+  partRole?: 'portal-spiral';
 }
 
 export interface IntroDoodleSpec {
   id: string;
+  animKind: DoodleAnimKind;
   startDelay: number; // ms
   duration: number; // ms
   pieces: AuthoredStrokePiece[];
+  /** Base visual radius used for dynamic procedural characters like Pac-Man / Ghost */
+  proceduralRadius?: number;
+  /** Initial spawn center for procedural characters */
+  spawnX?: number;
+  spawnY?: number;
 }
 
 export interface FinalizedPiece {
@@ -44,15 +66,13 @@ export interface FinalizedPiece {
   fillColor?: string;
   closed: boolean;
   detailOnly: boolean;
+  partRole?: 'portal-spiral';
   size: number;
   thinning: number;
   taperStart: number;
   taperEnd: number;
-  /** World points used during progressive intro draw */
   worldPoints: RawPoint[];
-  /** Stroke Path2D in local center-of-mass space once physics body is built */
   localPath: Path2D | null;
-  /** Optional inner fill Path2D in local center-of-mass space */
   localFillPath: Path2D | null;
   centerOffsetX: number;
   centerOffsetY: number;
@@ -61,23 +81,58 @@ export interface FinalizedPiece {
 export interface SketchEntity {
   id: string;
   source: 'intro' | 'user';
+  animKind?: DoodleAnimKind;
+  proceduralRadius?: number;
   pieces: FinalizedPiece[];
   body: Matter.Body | null;
-  /** Intro progressive animation state */
   introStartMs: number;
   introDurationMs: number;
   progress: number; // 0..1
   finalized: boolean;
-  /** Visual physical lift 0 (flat ink) -> 1 (lifted cutout) */
   lift: number;
-  /** Fade opacity for graceful stroke cap / undo */
   opacity: number;
   fadingOut: boolean;
-  /** Per-body orbital characteristics for Cursor Gravity */
   orbitRadius: number;
   orbitDirection: 1 | -1;
   boundingRadius: number;
   ignoredObstacleIds: Set<string>;
+  /** Live animation & Alive-mode roaming state */
+  animPhase: number;
+  facing: 1 | -1;
+  moveAngle: number;
+  squashX: number;
+  squashY: number;
+  roamVx: number;
+  roamVy: number;
+  roamTimer: number;
+  blinkCooldown: number;
+  isBlinking: boolean;
+  lookDx: number;
+  lookDy: number;
+  /** Smooth drag & throw state in Alive mode */
+  isGrabbed: boolean;
+  throwActive: boolean;
+  throwVx: number;
+  throwVy: number;
+  throwAngVel: number;
+}
+
+export interface RoamPellet {
+  x: number;
+  y: number;
+  eaten: boolean;
+  pop: number; // 0..1 pop-in scale
+}
+
+export interface MotionParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  color: string;
+  size: number;
 }
 
 export interface StaticObstacleRect {
@@ -97,6 +152,9 @@ export interface HeroLayoutMetrics {
 }
 
 export interface DebugSnapshot {
+  appVersion: AppVersion;
+  canDraw: boolean;
+  grabbedId: string | null;
   mode: PhysicsMode;
   gravity: { x: number; y: number };
   attractorActive: boolean;
@@ -108,6 +166,7 @@ export interface DebugSnapshot {
   bodies: Array<{
     id: string;
     source: 'intro' | 'user';
+    animKind?: DoodleAnimKind;
     x: number;
     y: number;
     vx: number;
@@ -123,6 +182,7 @@ declare global {
     __SKETCH_DEBUG__?: {
       getSnapshot: () => DebugSnapshot;
       setMode: (mode: PhysicsMode) => void;
+      setAppVersion: (version: AppVersion) => void;
     };
   }
 }

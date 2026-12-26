@@ -4,7 +4,13 @@ import { PhysicsDock } from './components/PhysicsDock';
 import { TopHeader } from './components/TopHeader';
 import { INK_OPTIONS } from './constants/palette';
 import { SketchController } from './engine/SketchController';
-import type { HeroLayoutMetrics, InkId, PhysicsMode, StaticObstacleRect } from './types/sketch';
+import type {
+  AppVersion,
+  HeroLayoutMetrics,
+  InkId,
+  PhysicsMode,
+  StaticObstacleRect,
+} from './types/sketch';
 
 function toPlainRect(rect: DOMRect) {
   return {
@@ -25,6 +31,7 @@ export function App() {
 
   const controllerRef = useRef<SketchController | null>(null);
 
+  const [appVersion, setAppVersion] = useState<AppVersion>('canvas');
   const [mode, setMode] = useState<PhysicsMode>('zero');
   const [activeInkId, setActiveInkId] = useState<InkId>('jet');
   const [totalCount, setTotalCount] = useState<number>(0);
@@ -70,6 +77,7 @@ export function App() {
       measureMetrics,
       callbacks: {
         onModeChange: (nextMode) => setMode(nextMode),
+        onVersionChange: (nextVersion) => setAppVersion(nextVersion),
         onCountsChange: ({ totalCount: nextTotal }) => setTotalCount(nextTotal),
         onMuteChange: (nextMuted) => setMuted(nextMuted),
       },
@@ -91,6 +99,10 @@ export function App() {
       controllerRef.current = null;
     };
   }, [measureMetrics]);
+
+  const handleVersionChange = useCallback((nextVersion: AppVersion) => {
+    controllerRef.current?.setAppVersion(nextVersion);
+  }, []);
 
   const handleModeChange = useCallback((nextMode: PhysicsMode) => {
     controllerRef.current?.setMode(nextMode);
@@ -133,16 +145,23 @@ export function App() {
         className="fixed inset-0 z-0 pointer-events-none"
       />
 
-      {/* Layer 1: Dynamic 60-120fps Fine-Liner Ink & Physics Canvas */}
+      {/* Layer 1: Dynamic 60-120fps Fine-Liner Ink, Animated Cast & Physics Canvas */}
       <canvas
         ref={inkCanvasRef}
         data-testid="sketch-canvas"
         aria-label="Interactive drafting canvas"
-        className="fixed inset-0 z-20 cursor-none touch-none"
+        className={`fixed inset-0 z-20 touch-none ${
+          appVersion === 'canvas' ? 'cursor-none' : 'cursor-default'
+        }`}
       />
 
-      {/* Quiet Top-Right Sound Control Only */}
-      <TopHeader muted={muted} onToggleMute={handleToggleMute} />
+      {/* Floating Dummy Navbar + Canvas/Alive Version Switcher + Mute */}
+      <TopHeader
+        appVersion={appVersion}
+        muted={muted}
+        onVersionChange={handleVersionChange}
+        onToggleMute={handleToggleMute}
+      />
 
       {/* Centered Hand-Inked Stacked Wordmark (z-10, pointer-events-none) */}
       <HeroContent heroRef={heroRef} />
@@ -150,6 +169,7 @@ export function App() {
       {/* Floating Bottom Control Dock (z-30) */}
       <PhysicsDock
         dockRef={dockRef}
+        appVersion={appVersion}
         mode={mode}
         activeInkId={activeInkId}
         totalCount={totalCount}

@@ -134,9 +134,6 @@ export function buildStrokePath2D(
   return new Path2D(outlineToSvgPathData(outline, offsetX, offsetY));
 }
 
-/**
- * Builds a clean closed fill Path2D from polygon contour points in local coordinates.
- */
 export function buildClosedFillPath2D(
   points: RawPoint[],
   offsetX = 0,
@@ -161,9 +158,6 @@ function pointSegmentDistance(p: RawPoint, a: RawPoint, b: RawPoint): number {
   return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
 }
 
-/**
- * Ramer-Douglas-Peucker simplification for stable capsule-chain physics colliders.
- */
 export function simplifyRDP(points: RawPoint[], epsilon = 5): RawPoint[] {
   if (points.length <= 2) return points.slice();
 
@@ -188,10 +182,6 @@ export function simplifyRDP(points: RawPoint[], epsilon = 5): RawPoint[] {
   return [start, end];
 }
 
-/**
- * Resamples a simplified polyline so capsule segments stay well-proportioned
- * and bounded to at most maxSegments parts per stroke piece.
- */
 export function preparePhysicsPolyline(
   points: RawPoint[],
   epsilon = 5.5,
@@ -237,9 +227,6 @@ export function preparePhysicsPolyline(
   return resampled;
 }
 
-/**
- * Arc-length-parameterized progressive slicing for silky smooth live intro drawing.
- */
 export function slicePointsByArcProgress(
   points: RawPoint[],
   progress: number

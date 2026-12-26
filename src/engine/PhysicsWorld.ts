@@ -586,7 +586,7 @@ export class PhysicsWorld {
 
       const activeBodies: SketchEntity[] = [];
       for (const entity of entities) {
-        if (entity.body) activeBodies.push(entity);
+        if (entity.body && !entity.isGrabbed) activeBodies.push(entity);
       }
 
       // 1) Individual orbital shell + exclusion core + stabilized tangential swirl

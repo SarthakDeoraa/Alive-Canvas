@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { AliveBehavior, computeWeightedThrowVelocity } from '../src/engine/AliveBehavior';
 import {
   computeCursorOrbitalForce,
   CURSOR_FIELD_CONFIG,
@@ -9,14 +10,20 @@ import {
   simplifyRDP,
   slicePointsByArcProgress,
 } from '../src/engine/StrokeGeometry';
-import type { RawPoint, SketchEntity } from '../src/types/sketch';
+import type { DoodleAnimKind, RawPoint, SketchEntity } from '../src/types/sketch';
 
-function makeEntity(world: PhysicsWorld, id: string, points: RawPoint[]): SketchEntity {
+function makeEntity(
+  world: PhysicsWorld,
+  id: string,
+  points: RawPoint[],
+  animKind?: DoodleAnimKind
+): SketchEntity {
   const built = world.createStrokeBody([{ points, size: 3.2 }], id);
   expect(built).not.toBeNull();
   const entity: SketchEntity = {
     id,
     source: 'user',
+    animKind,
     pieces: [
       {
         color: '#18181B',
@@ -45,6 +52,23 @@ function makeEntity(world: PhysicsWorld, id: string, points: RawPoint[]): Sketch
     orbitDirection: 1,
     boundingRadius: built!.boundingRadius,
     ignoredObstacleIds: new Set(),
+    animPhase: 0,
+    facing: 1,
+    moveAngle: 0,
+    squashX: 1,
+    squashY: 1,
+    roamVx: 0,
+    roamVy: 0,
+    roamTimer: 1,
+    blinkCooldown: 2,
+    isBlinking: false,
+    lookDx: -1,
+    lookDy: 0,
+    isGrabbed: false,
+    throwActive: false,
+    throwVx: 0,
+    throwVy: 0,
+    throwAngVel: 0,
   };
   world.addEntityBody(entity);
   return entity;
@@ -78,7 +102,7 @@ describe('StrokeGeometry', () => {
   });
 });
 
-describe('PhysicsWorld', () => {
+describe('PhysicsWorld & AliveBehavior', () => {
   it('builds stable convex capsule compound bodies even for self-intersecting loops and single dots', () => {
     const world = new PhysicsWorld();
 
@@ -161,5 +185,71 @@ describe('PhysicsWorld', () => {
     expect(outer.fx).toBeGreaterThan(0);
     expect(Math.abs(outer.fy)).toBeGreaterThan(0);
     expect(CURSOR_FIELD_CONFIG.coreRadius).toBeLessThan(CURSOR_FIELD_CONFIG.minOrbitRadius);
+  });
+
+  it('computes smooth clamped throw velocity and damps to zero after a pause', () => {
+    const fastSamples = [
+      { x: 100, y: 200, tMs: 1000 },
+      { x: 130, y: 195, tMs: 1016 },
+      { x: 170, y: 190, tMs: 1032 },
+      { x: 220, y: 180, tMs: 1048 },
+    ];
+    const v = computeWeightedThrowVelocity(fastSamples, 1052, 1650);
+    expect(v.vx).toBeGreaterThan(1000);
+    expect(Math.hypot(v.vx, v.vy)).toBeLessThanOrEqual(1650.1);
+
+    // Paused > 110ms before release -> smooth drop with 0 launch velocity
+    const paused = computeWeightedThrowVelocity(fastSamples, 1200, 1650);
+    expect(paused).toEqual({ vx: 0, vy: 0 });
+  });
+
+  it('AliveBehavior smoothly coasts thrown characters, bounces off walls, and hands off seamlessly back to roaming', () => {
+    const world = new PhysicsWorld();
+    const metrics = { width: 1440, height: 900, heroRect: null, obstacles: [] };
+    world.syncBoundsAndObstacles(1440, 900, [], []);
+
+    const mickey = makeEntity(
+      world,
+      'intro-mickey',
+      [
+        { x: 1300, y: 300 },
+        { x: 1340, y: 300 },
+        { x: 1340, y: 340 },
+      ],
+      'mickey'
+    );
+
+    const alive = new AliveBehavior();
+    alive.initForAlive([mickey], metrics);
+
+    // Launch briskly right toward right wall
+    alive.launchEntity(mickey, 900, 120);
+    expect(mickey.throwActive).toBe(true);
+
+    // Step ~250ms: should hit right wall and rebound leftward (throwVx < 0)
+    for (let i = 0; i < 16; i++) {
+      alive.update({
+        dtSec: 0.0167,
+        appVersion: 'alive',
+        physicsMode: 'zero',
+        entities: [mickey],
+        metrics,
+      });
+    }
+    expect(mickey.throwVx).toBeLessThan(0);
+    expect(mickey.body!.position.x).toBeLessThanOrEqual(1440 - 55);
+
+    // Step ~1.5s more: smoothly decelerates and hands back to autonomous roaming (throwActive === false)
+    for (let i = 0; i < 100; i++) {
+      alive.update({
+        dtSec: 0.0167,
+        appVersion: 'alive',
+        physicsMode: 'zero',
+        entities: [mickey],
+        metrics,
+      });
+    }
+    expect(mickey.throwActive).toBe(false);
+    expect(Number.isFinite(mickey.body!.position.x)).toBe(true);
   });
 });
